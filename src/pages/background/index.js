@@ -1,14 +1,19 @@
 // Polyfill window for libraries that expect it
 self.window = self;
 
-import { saveBookmark, countBookmarks, getBookmark } from '../../utils/storage';
+import { saveBookmark, countBookmarks, getBookmark, getAllBookmarks, deleteBookmark } from '../../utils/storage';
+import { translateTags } from '../../utils/ai';
 
-let migrationState = { isMigrating: false, current: 0, total: 0 };
+let migrationState = { isMigrating: false, current: 0, total: 0, statusText: '' };
 
-// Restore state from storage on startup
+// Restore state from storage on startup, BUT reset isMigrating to false
+// because if the script is starting up, any previous migration has definitely stopped.
 chrome.storage.local.get(['migrationState']).then((result) => {
     if (result.migrationState) {
-        migrationState = result.migrationState;
+        // Keep the counts for reference, but ensure isMigrating is false
+        migrationState = { ...result.migrationState, isMigrating: false, statusText: 'Ready' };
+        // Update storage with the reset state
+        chrome.storage.local.set({ migrationState });
     }
 });
 
@@ -41,21 +46,16 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.type === 'GET_ALL_BOOKMARKS') {
-        // Dynamic import to avoid top-level await issues if any, though imports are fine
-        import('../../utils/storage').then(({ getAllBookmarks }) => {
-            getAllBookmarks()
-                .then((bookmarks) => sendResponse({ bookmarks }))
-                .catch((error) => sendResponse({ error: error.message }));
-        });
+        getAllBookmarks()
+            .then((bookmarks) => sendResponse({ bookmarks }))
+            .catch((error) => sendResponse({ error: error.message }));
         return true;
     }
 
     if (request.type === 'DELETE_BOOKMARK') {
-        import('../../utils/storage').then(({ deleteBookmark }) => {
-            deleteBookmark(request.id)
-                .then(() => sendResponse({ success: true }))
-                .catch((error) => sendResponse({ error: error.message }));
-        });
+        deleteBookmark(request.id)
+            .then(() => sendResponse({ success: true }))
+            .catch((error) => sendResponse({ error: error.message }));
         return true;
     }
 
@@ -73,12 +73,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         (async () => {
             try {
                 const { apiKey, modelName } = request;
-                const { getAllBookmarks, saveBookmark } = await import('../../utils/storage');
-                const { translateTags } = await import('../../utils/ai');
 
                 const bookmarks = await getAllBookmarks();
 
-                await updateMigrationState({ isMigrating: true, current: 0, total: bookmarks.length });
+                await updateMigrationState({
+                    isMigrating: true,
+                    current: 0,
+                    total: bookmarks.length,
+                    statusText: 'Preparing...'
+                });
 
                 // 1. Migrate Categories (Static Map)
                 const catMap = {
@@ -87,20 +90,38 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     'News': 'ニュース',
                     'Humor': 'ユーモア',
                     'Life': '生活',
-                    'Other': 'その他'
+                    'Other': 'その他',
+                    'Gaming': 'ゲーム',
+                    'Games': 'ゲーム',
+                    'Health': '健康',
+                    'Music': '音楽',
+                    'Entertainment': 'エンタメ',
+                    'Shopping': 'ショッピング',
+                    'Business': 'ビジネス',
+                    'Education': '教育',
+                    'Productivity': '生産性',
+                    'Food': '食事'
                 };
 
                 // 2. Collect unique tags
+                await updateMigrationState({ ...migrationState, statusText: 'Collecting tags...' });
                 const allTags = new Set();
                 bookmarks.forEach(b => {
                     b.ai_analysis?.tags?.forEach(t => allTags.add(t));
                 });
 
                 // 3. Translate Tags (AI)
+                await updateMigrationState({ ...migrationState, statusText: `Translating ${allTags.size} tags...` });
                 const tagsArray = Array.from(allTags);
-                const tagMap = await translateTags(tagsArray, apiKey, modelName);
+                const tagMap = await translateTags(tagsArray, apiKey, modelName, async (processed, total) => {
+                    await updateMigrationState({
+                        ...migrationState,
+                        statusText: `Translating tags (${processed}/${total})...`
+                    });
+                });
 
                 // 4. Update Bookmarks
+                await updateMigrationState({ ...migrationState, statusText: 'Updating bookmarks...' });
                 let updatedCount = 0;
                 let processed = 0;
 
@@ -108,7 +129,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     processed++;
                     // Update progress every 5 items or at the end
                     if (processed % 5 === 0 || processed === bookmarks.length) {
-                        await updateMigrationState({ ...migrationState, current: processed });
+                        await updateMigrationState({
+                            ...migrationState,
+                            current: processed,
+                            statusText: `Updating bookmarks (${processed}/${bookmarks.length})...`
+                        });
                     }
 
                     if (!b.ai_analysis) continue;
@@ -153,7 +178,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     message: `${updatedCount} 件のブックマークを更新しました。`
                 });
 
-                await updateMigrationState({ isMigrating: false, current: 0, total: 0 });
+                await updateMigrationState({
+                    isMigrating: false,
+                    current: 0,
+                    total: 0,
+                    statusText: 'Completed'
+                });
                 sendResponse({ success: true, count: updatedCount });
 
             } catch (e) {
@@ -164,7 +194,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     title: '日本語化失敗',
                     message: `エラー: ${e.message}`
                 });
-                await updateMigrationState({ isMigrating: false, current: 0, total: 0 });
+                await updateMigrationState({
+                    isMigrating: false,
+                    current: 0,
+                    total: 0,
+                    statusText: 'Failed'
+                });
                 sendResponse({ success: false, error: e.message });
             }
         })();

@@ -16,7 +16,8 @@ export const categorizeBookmark = async (text, apiKey, modelName = "gemini-1.5-f
     `;
 
     const tryGenerate = async (mName) => {
-        const model = genAI.getGenerativeModel({ model: mName });
+        // Add timeout to prevent hanging
+        const model = genAI.getGenerativeModel({ model: mName }, { timeout: 15000 });
         const result = await model.generateContent(prompt);
         const response = await result.response;
         const textResponse = response.text();
@@ -76,29 +77,48 @@ export const listAvailableModels = async (apiKey) => {
     }
 };
 
-export const translateTags = async (tags, apiKey, modelName = "gemini-1.5-flash") => {
+export const translateTags = async (tags, apiKey, modelName = "gemini-1.5-flash", onProgress) => {
     if (!apiKey || tags.length === 0) return {};
 
     const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({ model: modelName });
 
-    const prompt = `
-      Translate the following list of tags to Japanese, following these rules:
-      1. Translate general nouns (e.g., "Router" -> "ルーター", "Technology" -> "テクノロジー").
-      2. KEEP proper nouns, product names, site names, and abbreviations in their original language (e.g., "INTERNET Watch", "Gemini", "iPhone", "IIJ", "SEIL").
-      3. Return ONLY a raw JSON object where keys are the original tags and values are the translated tags.
-
-      Tags: ${JSON.stringify(tags)}
-    `;
-
-    try {
-        const result = await model.generateContent(prompt);
-        const response = await result.response;
-        const textResponse = response.text();
-        const jsonString = textResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-        return JSON.parse(jsonString);
-    } catch (e) {
-        console.error("Tag translation failed:", e);
-        return {};
+    // Chunk tags to avoid hitting token limits or timeouts
+    const CHUNK_SIZE = 50;
+    const chunks = [];
+    for (let i = 0; i < tags.length; i += CHUNK_SIZE) {
+        chunks.push(tags.slice(i, i + CHUNK_SIZE));
     }
+
+    let allTranslations = {};
+    let processedCount = 0;
+
+    for (const chunk of chunks) {
+        const prompt = `
+          Translate the following list of tags to Japanese, following these rules:
+          1. Translate general nouns (e.g., "Router" -> "ルーター", "Technology" -> "テクノロジー").
+          2. Translate proper nouns, product names, and game titles into their common Japanese equivalents (e.g., "YuGiOh" -> "遊戯王", "Honkai Star Rail" -> "崩壊：スターレイル", "iPhone" -> "iPhone").
+          3. Only keep English if it is standard to use English in Japan (e.g., "JavaScript", "Python").
+          4. Return ONLY a raw JSON object where keys are the original tags and values are the translated tags.
+
+          Tags: ${JSON.stringify(chunk)}
+        `;
+
+        try {
+            const result = await model.generateContent(prompt);
+            const response = await result.response;
+            const textResponse = response.text();
+            const jsonString = textResponse.replace(/```json/g, '').replace(/```/g, '').trim();
+            const chunkResult = JSON.parse(jsonString);
+            Object.assign(allTranslations, chunkResult);
+        } catch (e) {
+            console.error("Tag translation chunk failed:", e);
+            // Continue to next chunk even if one fails
+        }
+
+        processedCount += chunk.length;
+        if (onProgress) onProgress(processedCount, tags.length);
+    }
+
+    return allTranslations;
 };

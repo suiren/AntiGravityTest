@@ -53,7 +53,11 @@ function App() {
     chrome.runtime.sendMessage({ type: 'GET_MIGRATION_STATUS' }, (response) => {
       if (response && response.isMigrating) {
         setIsMigrating(true);
-        setMigrationProgress({ current: response.current, total: response.total });
+        setMigrationProgress({
+          current: response.current,
+          total: response.total,
+          statusText: response.statusText
+        });
       }
     });
 
@@ -61,7 +65,11 @@ function App() {
     const listener = (message) => {
       if (message.type === 'MIGRATION_PROGRESS') {
         setIsMigrating(message.isMigrating);
-        setMigrationProgress({ current: message.current, total: message.total });
+        setMigrationProgress({
+          current: message.current,
+          total: message.total,
+          statusText: message.statusText
+        });
         if (!message.isMigrating && message.total > 0 && message.current === 0) {
           // Finished
           loadBookmarks();
@@ -157,9 +165,14 @@ function App() {
     setSortOrder('newest');
   };
 
-  const handleMigrate = async () => {
-    if (!confirm('既存のカテゴリーとタグをすべて日本語に変換します（固有名詞は維持されます）。\n\n処理はバックグラウンドで実行されるため、このウィンドウを閉じても構いません。\n完了すると通知でお知らせします。\n\n実行しますか？')) return;
+  const [showMigrationConfirm, setShowMigrationConfirm] = useState(false);
 
+  const handleMigrate = () => {
+    setShowMigrationConfirm(true);
+  };
+
+  const confirmMigrate = () => {
+    setShowMigrationConfirm(false);
     // Send message to background script
     chrome.runtime.sendMessage({
       type: 'MIGRATE_DATA',
@@ -168,8 +181,6 @@ function App() {
     }, (response) => {
       if (chrome.runtime.lastError) {
         alert('エラー: ' + chrome.runtime.lastError.message);
-      } else {
-        // UI update will happen via listener
       }
     });
   };
@@ -194,15 +205,15 @@ function App() {
     filtered.sort((a, b) => {
       const dateA = new Date(a.timestamp);
       const dateB = new Date(b.timestamp);
-      // scrapedAt logic (fallback to timestamp if missing, though scrapedAt isn't strictly tracked yet, using array index order logic is tricky here without explicit field.
-      // Assuming 'scrapedAt' is not yet in DB, we'll use timestamp for both for now or add scrapedAt later.
-      // Actually, for "Registration Order", we can just rely on the default array order if we didn't sort it, but we did sort it on load.
-      // Let's assume 'timestamp' is Tweet Date. 'Registration' is effectively when we scraped it.
-      // Since we don't have 'scrapedAt', we can't strictly do Registration Order yet unless we add it.
-      // For now, let's implement Tweet Date sorting.
+
+      // Fallback to timestamp if scrapedAt is missing (for older items)
+      const savedA = a.scrapedAt ? new Date(a.scrapedAt) : dateA;
+      const savedB = b.scrapedAt ? new Date(b.scrapedAt) : dateB;
 
       if (sortOrder === 'newest') return dateB - dateA;
       if (sortOrder === 'oldest') return dateA - dateB;
+      if (sortOrder === 'saved_newest') return savedB - savedA;
+      if (sortOrder === 'saved_oldest') return savedA - savedB;
       return 0;
     });
 
@@ -286,8 +297,10 @@ function App() {
               onChange={(e) => setSortOrder(e.target.value)}
               className="w-full bg-gray-900 border border-gray-800 rounded-lg px-4 py-3 appearance-none focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 cursor-pointer"
             >
-              <option value="newest">Date (Newest)</option>
-              <option value="oldest">Date (Oldest)</option>
+              <option value="newest">Tweet Date (Newest)</option>
+              <option value="oldest">Tweet Date (Oldest)</option>
+              <option value="saved_newest">Saved Date (Newest)</option>
+              <option value="saved_oldest">Saved Date (Oldest)</option>
             </select>
           </div>
 
@@ -377,9 +390,16 @@ function App() {
                           className="absolute left-0 top-0 bottom-0 bg-purple-600/30 transition-all duration-300"
                           style={{ width: `${(migrationProgress.current / Math.max(migrationProgress.total, 1)) * 100}%` }}
                         ></div>
-                        <div className="relative z-10 flex items-center gap-2">
-                          <div className="animate-spin rounded-full h-4 w-4 border-2 border-purple-200 border-t-transparent"></div>
-                          <span>処理中... {migrationProgress.current} / {migrationProgress.total}</span>
+                        <div className="relative z-10 flex flex-col items-center w-full">
+                          <div className="w-full bg-gray-700 rounded-full h-2.5 mb-2">
+                            <div
+                              className="bg-blue-600 h-2.5 rounded-full transition-all duration-300"
+                              style={{ width: `${(migrationProgress.current / migrationProgress.total) * 100}%` }}
+                            ></div>
+                          </div>
+                          <span className="text-sm text-gray-300">
+                            {migrationProgress.statusText || '処理中...'} {migrationProgress.current} / {migrationProgress.total}
+                          </span>
                         </div>
                       </>
                     ) : (
@@ -405,6 +425,34 @@ function App() {
                     保存
                   </button>
                 </div>
+              </div>
+            </div>
+          </div>
+        )}
+        {/* Migration Confirmation Modal */}
+        {showMigrationConfirm && (
+          <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[60] p-4">
+            <div className="bg-gray-900 border border-gray-800 rounded-xl p-6 max-w-sm w-full shadow-2xl">
+              <h3 className="text-lg font-bold text-white mb-4">日本語化を実行しますか？</h3>
+              <p className="text-gray-300 text-sm mb-6">
+                既存のカテゴリーとタグをすべて日本語に変換します（固有名詞は維持されます）。
+                <br /><br />
+                処理はバックグラウンドで実行されるため、このウィンドウを閉じても構いません。
+                完了すると通知でお知らせします。
+              </p>
+              <div className="flex justify-end gap-3">
+                <button
+                  onClick={() => setShowMigrationConfirm(false)}
+                  className="px-4 py-2 text-gray-400 hover:text-white text-sm"
+                >
+                  キャンセル
+                </button>
+                <button
+                  onClick={confirmMigrate}
+                  className="px-4 py-2 bg-purple-600 hover:bg-purple-500 text-white rounded font-bold text-sm"
+                >
+                  実行する
+                </button>
               </div>
             </div>
           </div>
